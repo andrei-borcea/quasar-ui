@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screens/logo.png" alt="Quasar UI" width="80" />
+  <img src="docs/screens/logo.svg" alt="Quasar UI" width="80" />
 </p>
 
 <h1 align="center">Quasar UI</h1>
@@ -23,11 +23,11 @@
 <!-- Drop your screenshots in docs/screens/ and reference them here -->
 | Dashboard | Topics | Topic Detail |
 |-----------|--------|--------------|
-| ![Dashboard](docs/screens/dashboard.png) | ![Topics](docs/screens/topics.png) | ![Topic Detail](docs/screens/topic-detail.png) |
+| ![Dashboard](docs/screens/dashboard.jpeg) | ![Topics](docs/screens/topics.jpeg) | ![Topic Detail](docs/screens/topic-detail.png) |
 
-| Subscriptions | Functions | Command Palette |
-|---------------|-----------|-----------------|
-| ![Subscriptions](docs/screens/subscriptions.png) | ![Functions](docs/screens/functions.png) | ![Command Palette](docs/screens/command-palette.png) |
+| Brokers | Command Palette |
+|---------------|-----------------|
+| ![Subscriptions](docs/screens/brokers.jpeg) | ![Command Palette](docs/screens/cmd-palette.png) |
 
 ## Features
 
