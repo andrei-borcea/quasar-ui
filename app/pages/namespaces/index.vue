@@ -1,9 +1,11 @@
 <script setup lang="ts">
 const api = usePulsarApi()
 const toast = useToast()
+const pool = useConcurrencyPool(20)
 
 const loading = ref(false)
 const refreshing = ref(false)
+const loadingStats = ref(false)
 
 interface NamespaceRow {
   tenant: string
@@ -16,6 +18,10 @@ interface NamespaceRow {
 
 const namespaceRows = ref<NamespaceRow[]>([])
 const availableTenants = ref<string[]>([])
+
+// Pagination
+const page = ref(1)
+const pageSize = ref(50)
 
 function fmtBytes(b: number): string {
   if (b >= 1_073_741_824) return `${(b / 1_073_741_824).toFixed(1)} GB`
@@ -40,7 +46,9 @@ async function loadNamespaces() {
     const tenantList = await api.tenants.list().catch(() => [])
     availableTenants.value = tenantList
     const rows: NamespaceRow[] = []
-    for (const tenant of tenantList) {
+
+    // Fetch namespaces for all tenants in parallel
+    await pool.all(tenantList.map((tenant: string) => async () => {
       const nsList = await api.namespaces.list(tenant).catch(() => [])
       for (const ns of nsList) {
         const nsName = ns.includes('/') ? ns.split('/').pop()! : ns
@@ -53,19 +61,22 @@ async function loadNamespaces() {
           backlogSize: 0,
         })
       }
-    }
+    }))
+
     namespaceRows.value = rows
-    // Fetch stats in background
-    fetchAllStats()
+    // Fetch stats only for visible page
+    fetchVisibleStats()
   } finally {
     loading.value = false
     refreshing.value = false
   }
 }
 
-async function fetchAllStats() {
-  await Promise.allSettled(
-    namespaceRows.value.map(async (row, idx) => {
+async function fetchVisibleStats() {
+  loadingStats.value = true
+  try {
+    const visible = pagedNamespaces.value
+    await pool.all(visible.map((row) => async () => {
       try {
         const [regular, partitioned] = await Promise.all([
           api.topics.list(row.tenant, row.namespace).catch(() => []),
@@ -79,9 +90,9 @@ async function fetchAllStats() {
         let storageSize = 0
         let backlogSize = 0
 
-        // Fetch stats per topic
-        await Promise.allSettled(
-          allTopics.map(async (t) => {
+        // Fetch stats per topic with concurrency limit
+        await pool.all(
+          allTopics.slice(0, 100).map((t) => async () => {
             const topicName = t.split('/').pop() || t
             try {
               const s = await api.topics.getStats(row.tenant, row.namespace, topicName)
@@ -91,15 +102,18 @@ async function fetchAllStats() {
           })
         )
 
-        namespaceRows.value[idx] = {
-          ...row,
-          topicCount: allTopics.length,
-          storageSize,
-          backlogSize,
+        const idx = namespaceRows.value.findIndex(r => r.fullName === row.fullName)
+        if (idx >= 0) {
+          const existing = namespaceRows.value[idx]!
+          existing.topicCount = allTopics.length
+          existing.storageSize = storageSize
+          existing.backlogSize = backlogSize
         }
       } catch { /* skip */ }
-    })
-  )
+    }))
+  } finally {
+    loadingStats.value = false
+  }
 }
 
 onMounted(loadNamespaces)
@@ -115,6 +129,17 @@ const filteredNamespaces = computed(() => {
     r.fullName.toLowerCase().includes(q)
   )
 })
+
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredNamespaces.value.length / pageSize.value)))
+
+const pagedNamespaces = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filteredNamespaces.value.slice(start, start + pageSize.value)
+})
+
+watch(search, () => { page.value = 1 })
+watch(page, () => fetchVisibleStats())
+watch(pageSize, () => { page.value = 1; fetchVisibleStats() })
 
 // Aggregates
 const totalTopics = computed(() => namespaceRows.value.reduce((s, r) => s + r.topicCount, 0))
@@ -183,7 +208,10 @@ async function confirmDelete() {
     </div>
 
     <!-- Namespace Table -->
-    <div class="rounded-xl border border-neutral-800/60 overflow-hidden bg-neutral-900/40">
+    <div class="rounded-xl border border-neutral-800/60 overflow-hidden bg-neutral-900/40 relative">
+      <div v-if="refreshing || loadingStats" class="absolute top-0 left-0 right-0 h-0.5 z-10 overflow-hidden">
+        <div class="h-full bg-primary/60 animate-progress-bar" />
+      </div>
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
@@ -208,7 +236,7 @@ async function confirmDelete() {
           </tbody>
           <tbody v-else class="divide-y divide-neutral-800/60">
             <tr
-              v-for="row in filteredNamespaces"
+              v-for="row in pagedNamespaces"
               :key="row.fullName"
               class="hover:bg-neutral-800/20 transition-colors group"
             >
@@ -290,6 +318,29 @@ async function confirmDelete() {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- Pagination -->
+      <div v-if="!loading && filteredNamespaces.length > pageSize" class="flex items-center justify-between px-5 py-3 border-t border-neutral-800/60 bg-neutral-800/20">
+        <div class="flex items-center gap-3">
+          <span class="text-xs text-neutral-400">
+            Showing {{ (page - 1) * pageSize + 1 }}-{{ Math.min(page * pageSize, filteredNamespaces.length) }} of {{ filteredNamespaces.length }}
+          </span>
+          <select
+            :value="pageSize"
+            @change="pageSize = Number(($event.target as HTMLSelectElement).value)"
+            class="text-xs bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-neutral-300"
+          >
+            <option :value="25">25 / page</option>
+            <option :value="50">50 / page</option>
+            <option :value="100">100 / page</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-1">
+          <UButton icon="i-lucide-chevron-left" variant="ghost" color="neutral" size="xs" :disabled="page <= 1" @click="page--" />
+          <span class="text-xs text-neutral-400 px-2">{{ page }} / {{ totalPages }}</span>
+          <UButton icon="i-lucide-chevron-right" variant="ghost" color="neutral" size="xs" :disabled="page >= totalPages" @click="page++" />
+        </div>
       </div>
     </div>
 

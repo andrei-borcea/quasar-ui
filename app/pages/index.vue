@@ -1,5 +1,6 @@
 <script setup lang="ts">
 const api = usePulsarApi()
+const pool = useConcurrencyPool(20)
 
 const loading = ref(true)
 const refreshing = ref(false)
@@ -49,7 +50,7 @@ async function loadDashboard() {
     // Broker health + load
     if (clusterList.length) {
       const [brokers, health, load] = await Promise.all([
-        api.brokers.list(clusterList[0]).catch(() => []),
+        api.brokers.list(clusterList[0]!).catch(() => []),
         api.brokers.health().then(() => true).catch(() => false),
         api.brokers.getLoadReport().catch(() => null),
       ])
@@ -58,13 +59,13 @@ async function loadDashboard() {
       loadReport.value = load
     }
 
-    // Namespace & topic data
+    // Namespace & topic data — fetch all tenants in parallel
+    const tenantInfo: typeof tenantDetails.value = []
+    const allTopics: typeof topicStats.value = []
     let nsCount = 0
     let tCount = 0
-    const allTopics: typeof topicStats.value = []
-    const tenantInfo: typeof tenantDetails.value = []
 
-    for (const tenant of tenantList) {
+    await pool.all(tenantList.map((tenant: string) => async () => {
       const [nsList, tenantData] = await Promise.all([
         api.namespaces.list(tenant).catch(() => []),
         api.tenants.get(tenant).catch(() => null),
@@ -72,14 +73,15 @@ async function loadDashboard() {
       nsCount += nsList.length
       let tenantTopicCount = 0
 
-      for (const ns of nsList) {
+      // Fetch topics per namespace in parallel
+      await pool.all(nsList.map((ns: string) => async () => {
         const nsName = ns.includes('/') ? ns.split('/').pop()! : ns
         const topicList = await api.topics.list(tenant, nsName).catch(() => [])
         tCount += topicList.length
         tenantTopicCount += topicList.length
 
-        // Get stats for each topic (limit to avoid too many requests)
-        for (const t of topicList.slice(0, 10)) {
+        // Get stats for top topics only (limit per namespace for dashboard)
+        await pool.all(topicList.slice(0, 10).map((t: string) => async () => {
           const topicName = t.split('/').pop() || t
           try {
             const s = await api.topics.getStats(tenant, nsName, topicName)
@@ -95,8 +97,8 @@ async function loadDashboard() {
               publishers: s.publishers?.length ?? 0,
             })
           } catch { /* skip */ }
-        }
-      }
+        }))
+      }))
 
       tenantInfo.push({
         name: tenant,
@@ -104,7 +106,7 @@ async function loadDashboard() {
         topics: tenantTopicCount,
         allowedClusters: tenantData?.allowedClusters || [],
       })
-    }
+    }))
 
     stats.namespaces = nsCount
     stats.topics = tCount

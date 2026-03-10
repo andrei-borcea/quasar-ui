@@ -1,6 +1,6 @@
 const STORAGE_KEY = 'quasar-auto-refresh'
 
-const DEFAULT_INTERVAL = 10
+const DEFAULT_INTERVAL = 30
 
 const globalInterval = ref<number>(
   typeof localStorage !== 'undefined'
@@ -10,11 +10,25 @@ const globalInterval = ref<number>(
 
 export function useAutoRefresh(onTick: () => void | Promise<void>) {
   let timer: ReturnType<typeof setInterval> | null = null
+  let refreshInProgress = false
+
+  async function tick() {
+    // Skip if tab is hidden
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    // Skip if previous refresh is still running
+    if (refreshInProgress) return
+    refreshInProgress = true
+    try {
+      await onTick()
+    } finally {
+      refreshInProgress = false
+    }
+  }
 
   function start() {
     stop()
     if (globalInterval.value > 0) {
-      timer = setInterval(() => onTick(), globalInterval.value * 1000)
+      timer = setInterval(() => tick(), globalInterval.value * 1000)
     }
   }
 
@@ -29,6 +43,16 @@ export function useAutoRefresh(onTick: () => void | Promise<void>) {
       else localStorage.removeItem(STORAGE_KEY)
     }
     start()
+  }
+
+  // Pause/resume when tab visibility changes
+  if (typeof document !== 'undefined') {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') start()
+      else stop()
+    }
+    onMounted(() => document.addEventListener('visibilitychange', onVisibilityChange))
+    onUnmounted(() => document.removeEventListener('visibilitychange', onVisibilityChange))
   }
 
   watch(globalInterval, () => start())

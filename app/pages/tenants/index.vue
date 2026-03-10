@@ -1,6 +1,7 @@
 <script setup lang="ts">
 const api = usePulsarApi()
 const toast = useToast()
+const pool = useConcurrencyPool(20)
 
 const loading = ref(false)
 const refreshing = ref(false)
@@ -24,7 +25,9 @@ async function loadTenants() {
   try {
     const tenantList = await api.tenants.list().catch(() => [])
     const rows: TenantRow[] = []
-    for (const name of tenantList) {
+
+    // Fetch tenant info in parallel
+    await pool.all(tenantList.map((name: string) => async () => {
       const info = await api.tenants.get(name).catch(() => ({}))
       rows.push({
         name,
@@ -33,7 +36,8 @@ async function loadTenants() {
         namespaceCount: 0,
         topicCount: 0,
       })
-    }
+    }))
+
     tenantRows.value = rows
     // Fetch namespace/topic counts in background
     fetchAllCounts()
@@ -44,13 +48,15 @@ async function loadTenants() {
 }
 
 async function fetchAllCounts() {
-  await Promise.allSettled(
-    tenantRows.value.map(async (row, idx) => {
+  await pool.all(
+    tenantRows.value.map((row, idx) => async () => {
       try {
         const nsList = await api.namespaces.list(row.name).catch(() => [])
         const nsCount = nsList.length
         let topicCount = 0
-        for (const ns of nsList) {
+
+        // Fetch topic counts in parallel per namespace
+        await pool.all(nsList.map((ns: string) => async () => {
           const nsName = ns.includes('/') ? ns.split('/').pop()! : ns
           const [regular, partitioned] = await Promise.all([
             api.topics.list(row.name, nsName).catch(() => []),
@@ -58,7 +64,8 @@ async function fetchAllCounts() {
           ])
           const allTopics = new Set([...regular, ...partitioned])
           topicCount += allTopics.size
-        }
+        }))
+
         tenantRows.value[idx] = {
           ...row,
           namespaceCount: nsCount,

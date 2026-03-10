@@ -13,10 +13,12 @@ const items = ref<CommandItem[]>([])
 const loading = ref(false)
 const lastFetched = ref(0)
 
-const CACHE_TTL = 30_000 // 30s
+const CACHE_TTL = 120_000 // 2 minutes
+const MAX_TOPIC_ITEMS = 500
 
 export function useCommandPalette() {
   const api = usePulsarApi()
+  const pool = useConcurrencyPool(10)
   const { authenticated } = usePulsarAuth()
 
   const staticItems: CommandItem[] = [
@@ -37,6 +39,7 @@ export function useCommandPalette() {
 
     loading.value = true
     const dynamicItems: CommandItem[] = []
+    let topicCount = 0
 
     try {
       const [clusterList, tenantList] = await Promise.all([
@@ -66,8 +69,8 @@ export function useCommandPalette() {
         })
       }
 
-      // Fetch namespaces and topics per tenant
-      await Promise.allSettled(tenantList.map(async (tenant: string) => {
+      // Fetch namespaces and topics per tenant (concurrency-limited)
+      await pool.all(tenantList.map((tenant: string) => async () => {
         const nsList = await api.namespaces.list(tenant).catch(() => [])
         for (const ns of nsList) {
           const nsName = ns.includes('/') ? ns.split('/').pop()! : ns
@@ -80,17 +83,22 @@ export function useCommandPalette() {
             to: `/namespaces/${tenant}/${nsName}`,
           })
 
-          const topics = await api.topics.list(tenant, nsName).catch(() => [])
-          for (const t of topics) {
-            const topicName = t.split('/').pop() || t
-            dynamicItems.push({
-              id: `topic-${tenant}-${nsName}-${topicName}`,
-              label: topicName,
-              description: `${tenant}/${nsName}`,
-              icon: 'i-lucide-radio',
-              category: 'topic',
-              to: `/topics/${tenant}/${nsName}/${topicName}`,
-            })
+          // Cap total topic items to avoid memory issues
+          if (topicCount < MAX_TOPIC_ITEMS) {
+            const topics = await api.topics.list(tenant, nsName).catch(() => [])
+            for (const t of topics) {
+              if (topicCount >= MAX_TOPIC_ITEMS) break
+              const topicName = t.split('/').pop() || t
+              dynamicItems.push({
+                id: `topic-${tenant}-${nsName}-${topicName}`,
+                label: topicName,
+                description: `${tenant}/${nsName}`,
+                icon: 'i-lucide-radio',
+                category: 'topic',
+                to: `/topics/${tenant}/${nsName}/${topicName}`,
+              })
+              topicCount++
+            }
           }
 
           // Functions

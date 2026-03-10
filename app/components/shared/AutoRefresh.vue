@@ -5,10 +5,10 @@ const { interval, setInterval: setRefreshInterval } = useAutoRefresh(() => emit(
 
 const options = [
   { label: 'Off', value: 0 },
-  { label: '5s', value: 5 },
   { label: '10s', value: 10 },
-  { label: '20s', value: 20 },
   { label: '30s', value: 30 },
+  { label: '60s', value: 60 },
+  { label: '120s', value: 120 },
 ]
 
 const countdown = ref(0)

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 const api = usePulsarApi()
 const toast = useToast()
+const pool = useConcurrencyPool(20)
 
 const loading = ref(true)
 const refreshing = ref(false)
+const loadingStats = ref(false)
 
 interface TopicRow {
   tenant: string
@@ -18,11 +20,16 @@ interface TopicRow {
   publishers: number
   subscriptions: number
   replicationRate: number
+  statsLoaded: boolean
 }
 
 const topicRows = ref<TopicRow[]>([])
 const availableTenants = ref<string[]>([])
 const tenantNamespaces = ref<Record<string, string[]>>({})
+
+// Pagination
+const page = ref(1)
+const pageSize = ref(50)
 
 function fmtBytes(b: number): string {
   if (b >= 1_073_741_824) return `${(b / 1_073_741_824).toFixed(1)} GB`
@@ -52,67 +59,86 @@ async function loadTopics() {
     availableTenants.value = tenantList
     const nsMap: Record<string, string[]> = {}
     const rows: TopicRow[] = []
-    for (const tenant of tenantList) {
+
+    // Fetch all namespaces in parallel (concurrency-limited)
+    const nsByTenant: Record<string, string[]> = {}
+    await pool.all(tenantList.map((tenant: string) => async () => {
       const nsList = await api.namespaces.list(tenant).catch(() => [])
-      nsMap[tenant] = nsList.map(ns => ns.includes('/') ? ns.split('/').pop()! : ns)
-      for (const ns of nsList) {
-        const nsName = ns.includes('/') ? ns.split('/').pop()! : ns
-        const [regular, partitioned] = await Promise.all([
-          api.topics.list(tenant, nsName).catch(() => []),
-          api.topics.listPartitioned(tenant, nsName).catch(() => [])
-        ])
-        const partitionedSet = new Set(partitioned)
-        const allTopics = [...regular]
-        for (const t of partitioned) {
-          if (!(regular as string[]).includes(t)) allTopics.push(t)
-        }
-        for (const t of allTopics) {
-          const topicName = t.split('/').pop() || t
-          rows.push({
-            tenant,
-            namespace: nsName,
-            topic: topicName,
-            fullName: t,
-            partitioned: partitionedSet.has(t),
-            msgRateIn: 0,
-            msgRateOut: 0,
-            storageSize: 0,
-            backlogSize: 0,
-            publishers: 0,
-            subscriptions: 0,
-            replicationRate: 0,
-          })
-        }
+      nsByTenant[tenant] = nsList.map(ns => ns.includes('/') ? ns.split('/').pop()! : ns)
+      nsMap[tenant] = nsByTenant[tenant]
+    }))
+
+    // Fetch all topic lists in parallel (concurrency-limited)
+    const topicFetches: Array<() => Promise<void>> = []
+    for (const tenant of tenantList) {
+      for (const nsName of (nsByTenant[tenant] || [])) {
+        topicFetches.push(async () => {
+          const [regular, partitioned] = await Promise.all([
+            api.topics.list(tenant, nsName).catch(() => []),
+            api.topics.listPartitioned(tenant, nsName).catch(() => [])
+          ])
+          const partitionedSet = new Set(partitioned)
+          const allTopics = [...regular]
+          for (const t of partitioned) {
+            if (!(regular as string[]).includes(t)) allTopics.push(t)
+          }
+          for (const t of allTopics) {
+            const topicName = t.split('/').pop() || t
+            rows.push({
+              tenant,
+              namespace: nsName,
+              topic: topicName,
+              fullName: t,
+              partitioned: partitionedSet.has(t),
+              msgRateIn: 0,
+              msgRateOut: 0,
+              storageSize: 0,
+              backlogSize: 0,
+              publishers: 0,
+              subscriptions: 0,
+              replicationRate: 0,
+              statsLoaded: false,
+            })
+          }
+        })
       }
     }
+    await pool.all(topicFetches)
+
     topicRows.value = rows
     tenantNamespaces.value = nsMap
-    // Fetch stats in background
-    fetchAllStats()
+    // Fetch stats only for visible page
+    fetchVisibleStats()
   } finally {
     loading.value = false
     refreshing.value = false
   }
 }
 
-async function fetchAllStats() {
-  const results = await Promise.allSettled(
-    topicRows.value.map(async (row, idx) => {
+async function fetchVisibleStats() {
+  loadingStats.value = true
+  try {
+    const visible = pagedTopics.value
+    await pool.all(visible.map((row) => async () => {
       try {
         const s = await api.topics.getStats(row.tenant, row.namespace, row.topic)
-        topicRows.value[idx] = {
-          ...row,
-          msgRateIn: s.msgRateIn ?? 0,
-          msgRateOut: s.msgRateOut ?? 0,
-          storageSize: s.storageSize ?? 0,
-          backlogSize: s.backlogSize ?? 0,
-          publishers: s.publishers?.length ?? 0,
-          subscriptions: Object.keys(s.subscriptions ?? {}).length,
-          replicationRate: s.replicationRate ?? 0,
+        const idx = topicRows.value.findIndex(r => r.fullName === row.fullName)
+        if (idx >= 0) {
+          const existing = topicRows.value[idx]!
+          existing.msgRateIn = s.msgRateIn ?? 0
+          existing.msgRateOut = s.msgRateOut ?? 0
+          existing.storageSize = s.storageSize ?? 0
+          existing.backlogSize = s.backlogSize ?? 0
+          existing.publishers = s.publishers?.length ?? 0
+          existing.subscriptions = Object.keys(s.subscriptions ?? {}).length
+          existing.replicationRate = s.replicationRate ?? 0
+          existing.statsLoaded = true
         }
       } catch { /* skip */ }
-    })
-  )
+    }))
+  } finally {
+    loadingStats.value = false
+  }
 }
 
 onMounted(loadTopics)
@@ -128,6 +154,20 @@ const filteredTopics = computed(() => {
     r.tenant.toLowerCase().includes(q)
   )
 })
+
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredTopics.value.length / pageSize.value)))
+
+const pagedTopics = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filteredTopics.value.slice(start, start + pageSize.value)
+})
+
+// Reset to page 1 when search changes
+watch(search, () => { page.value = 1 })
+
+// Fetch stats when page changes
+watch(page, () => fetchVisibleStats())
+watch(pageSize, () => { page.value = 1; fetchVisibleStats() })
 
 // Aggregates
 const totalStorage = computed(() => topicRows.value.reduce((s, t) => s + t.storageSize, 0))
@@ -208,7 +248,7 @@ async function confirmDelete() {
     <!-- Topic Table -->
     <div class="rounded-xl border border-neutral-800/60 overflow-hidden bg-neutral-900/40 relative">
       <!-- Refresh progress bar -->
-      <div v-if="refreshing" class="absolute top-0 left-0 right-0 h-0.5 z-10 overflow-hidden">
+      <div v-if="refreshing || loadingStats" class="absolute top-0 left-0 right-0 h-0.5 z-10 overflow-hidden">
         <div class="h-full bg-primary/60 animate-progress-bar" />
       </div>
       <div class="overflow-x-auto">
@@ -241,7 +281,7 @@ async function confirmDelete() {
           </tbody>
           <tbody v-else class="divide-y divide-neutral-800/60">
             <tr
-              v-for="row in filteredTopics"
+              v-for="row in pagedTopics"
               :key="row.fullName"
               class="hover:bg-neutral-800/20 transition-colors group"
             >
@@ -352,6 +392,43 @@ async function confirmDelete() {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- Pagination -->
+      <div v-if="!loading && filteredTopics.length > pageSize" class="flex items-center justify-between px-5 py-3 border-t border-neutral-800/60 bg-neutral-800/20">
+        <div class="flex items-center gap-3">
+          <span class="text-xs text-neutral-400">
+            Showing {{ (page - 1) * pageSize + 1 }}-{{ Math.min(page * pageSize, filteredTopics.length) }} of {{ filteredTopics.length }}
+          </span>
+          <select
+            :value="pageSize"
+            @change="pageSize = Number(($event.target as HTMLSelectElement).value)"
+            class="text-xs bg-neutral-800 border border-neutral-700 rounded px-2 py-1 text-neutral-300"
+          >
+            <option :value="25">25 / page</option>
+            <option :value="50">50 / page</option>
+            <option :value="100">100 / page</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-1">
+          <UButton
+            icon="i-lucide-chevron-left"
+            variant="ghost"
+            color="neutral"
+            size="xs"
+            :disabled="page <= 1"
+            @click="page--"
+          />
+          <span class="text-xs text-neutral-400 px-2">{{ page }} / {{ totalPages }}</span>
+          <UButton
+            icon="i-lucide-chevron-right"
+            variant="ghost"
+            color="neutral"
+            size="xs"
+            :disabled="page >= totalPages"
+            @click="page++"
+          />
+        </div>
       </div>
     </div>
 
