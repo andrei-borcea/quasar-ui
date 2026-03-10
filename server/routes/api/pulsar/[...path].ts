@@ -45,12 +45,18 @@ export default defineEventHandler(async (event) => {
       const response = await fetch(target, { headers })
       const contentType = response.headers.get('content-type')
       let body: any
+      const rawText = await response.text()
 
       // Parse JSON so that h3 can re-serialize it properly
       if (contentType?.includes('application/json')) {
-        body = await response.json()
+        try {
+          body = JSON.parse(rawText)
+        } catch {
+          // Some Pulsar endpoints (e.g. /health) return plain text with JSON content-type
+          body = rawText
+        }
       } else {
-        body = await response.text()
+        body = rawText
       }
 
       const entry = { body, status: response.status, contentType, expiresAt: Date.now() + 5000 }
